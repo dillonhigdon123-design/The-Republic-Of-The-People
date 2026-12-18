@@ -1,3 +1,4 @@
+
 import { createClient } from '@supabase/supabase-js';
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from './public/config.js';
 import { BLOCKED_WORDS } from './public/words.js';
@@ -12,6 +13,7 @@ const configured =
 
 let supabase, user = null, profile = null;
 let activeRoom = 'general', msgSub = null, lockTimer = null;
+let lockCheckRunning = false;
 let messages = [], rooms = [], banned = false, lockState = false;
 
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
@@ -209,35 +211,43 @@ function stopLockPolling() {
   }
 }
 
-function startLockPolling() {
-  stopLockPolling();
+async function checkLockdown() {
+  if (lockCheckRunning || !supabase) return;
+  lockCheckRunning = true;
 
-  lockTimer = setInterval(async () => {
-    if (!user || !profile) return;
+  try {
+    const locked = await getLockdownStatus();
 
-    try {
-      const locked = await getLockdownStatus();
+    if (locked === lockState) return;
 
-      if (locked !== lockState) {
-        lockState = locked;
+    lockState = locked;
 
-        if (locked) {
-          await clearRoomSubscription();
-          renderLockdown();
-        } else {
-          stopLockPolling();
-          await loadApp();
-        }
+    if (locked) {
+      await clearRoomSubscription();
+      renderLockdown();
+    } else {
+      if (document.querySelector('#unlockForm') ||
+          document.querySelector('#lockdownScreen')) {
+        await loadApp();
       }
-    } catch (error) {
-      console.error('Lockdown status check failed:', error);
     }
-  }, 3500);
+  } catch (error) {
+    console.error('Lockdown status check failed:', error);
+  } finally {
+    lockCheckRunning = false;
+  }
+}
+
+function startLockPolling() {
+  if (lockTimer) return;
+
+  lockTimer = setInterval(checkLockdown, 3500);
 }
 
 function renderLockdown() {
   app.innerHTML = `
-    <main class="auth-shell" style="min-height:100vh;display:grid;place-items:center;text-align:center;background:#080808;color:white;padding:24px">
+    <main id="lockdownScreen" class="auth-shell"
+      style="min-height:100vh;display:grid;place-items:center;text-align:center;background:#080808;color:white;padding:24px">
       <section>
         <h1 style="font-size:clamp(2rem,7vw,4rem);letter-spacing:.08em;margin-bottom:12px">
           SECURITY BREACH
@@ -245,6 +255,7 @@ function renderLockdown() {
         <h2 style="font-size:clamp(1.2rem,4vw,2rem);letter-spacing:.12em;color:#ff5555">
           TEMPORARY LOCK IN PLACE
         </h2>
+
         ${profile?.role === 'admin' ? `
           <form id="unlockForm" style="margin:36px auto 0;max-width:320px">
             <p>Administrator verification</p>
@@ -257,10 +268,20 @@ function renderLockdown() {
             </button>
             <p id="lockNotice" class="notice"></p>
           </form>
-        ` : ''}
+        ` : user ? `
+          <p style="margin-top:28px">The Republic is temporarily unavailable.</p>
+        ` : `
+          <p style="margin-top:28px">The Republic is temporarily unavailable.</p>
+          <button class="primary" id="adminSignIn" type="button"
+            style="margin-top:18px">Administrator sign in</button>
+        `}
       </section>
     </main>
   `;
+
+  document.querySelector('#adminSignIn')?.addEventListener('click', () => {
+    authView('Sign in with the Administrator account to unlock the Republic.');
+  });
 
   if (profile?.role === 'admin') {
     document.querySelector('#unlockForm').onsubmit = async event => {
@@ -282,7 +303,9 @@ function renderLockdown() {
         if (error) throw error;
 
         document.querySelector('#lockNotice').textContent =
-          'Unlock accepted. Reloading...';
+          'Unlock accepted. Checking site status...';
+
+        await checkLockdown();
       } catch (error) {
         document.querySelector('#lockNotice').textContent =
           safeError(error);
@@ -290,8 +313,6 @@ function renderLockdown() {
       }
     };
   }
-
-  startLockPolling();
 }
 
 async function activateLockdown() {
@@ -472,8 +493,6 @@ function showPasswordResetView() {
 /* ---------------- APP LOADING ---------------- */
 
 async function loadApp() {
-  stopLockPolling();
-
   const {
     data: { user: currentUser },
     error: userError
@@ -483,7 +502,29 @@ async function loadApp() {
 
   user = currentUser;
 
+  // Check lockdown before deciding whether to show authentication or chat.
+  lockState = await getLockdownStatus();
+
+  if (lockState) {
+    if (user) {
+      const { data: currentProfile } = await supabase
+        .from('profiles')
+        .select('id,username,role')
+        .eq('id', user.id)
+        .single();
+
+      profile = currentProfile || null;
+    } else {
+      profile = null;
+    }
+
+    await clearRoomSubscription();
+    renderLockdown();
+    return;
+  }
+
   if (!user) {
+    profile = null;
     authView();
     return;
   }
@@ -496,13 +537,6 @@ async function loadApp() {
 
   if (profileError) throw profileError;
   profile = currentProfile;
-
-  lockState = await getLockdownStatus();
-
-  if (lockState) {
-    renderLockdown();
-    return;
-  }
 
   await getRooms();
 
@@ -661,7 +695,6 @@ async function renderShell() {
   });
 
   document.querySelector('#signout').onclick = async () => {
-    stopLockPolling();
     await clearRoomSubscription();
 
     const { error } = await supabase.auth.signOut();
@@ -1131,7 +1164,6 @@ async function init() {
     }
 
     if (event === 'SIGNED_OUT') {
-      stopLockPolling();
       user = null;
       profile = null;
       clearRoomSubscription();
@@ -1147,12 +1179,15 @@ async function init() {
 
     if (error) throw error;
 
+    // Start one site-wide checker. It runs on the login screen,
+    // the chat screen, and the lockdown screen.
+    startLockPolling();
+
     if (window.location.hash.includes('type=recovery')) {
       showPasswordResetView();
-    } else if (session) {
-      await loadApp();
     } else {
-      authView();
+      // loadApp checks lockdown before displaying either login or chat.
+      await loadApp();
     }
   } catch (error) {
     app.innerHTML = `
