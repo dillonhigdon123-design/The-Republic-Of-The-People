@@ -37,6 +37,7 @@ function authView(message = '') {
       <section class="auth-card">
         <div class="tabs"><button class="tab active" id="loginTab" type="button">Sign in</button><button class="tab" id="signupTab" type="button">Create account</button></div>
         <form id="authForm"><label>Email<input type="email" id="email" required autocomplete="email"></label><label id="usernameLabel" hidden>Username<input id="username" maxlength="24" minlength="3" autocomplete="username" placeholder="Shown to other members"></label><label>Password<input type="password" id="password" minlength="8" required autocomplete="current-password"></label><button class="primary full" type="submit" id="authSubmit">Sign in</button></form>
+        <button class="quiet full" id="forgotPassword" type="button">Forgot password?</button>
         <p id="notice" class="notice">${esc(message)}</p><p class="tiny muted">Be respectful. Never share passwords, home addresses, or private information.</p>
       </section>
     </main>`;
@@ -48,9 +49,34 @@ function authView(message = '') {
     document.querySelector('#usernameLabel').hidden = mode !== 'signup';
     document.querySelector('#password').autocomplete = mode === 'signup' ? 'new-password' : 'current-password';
     document.querySelector('#authSubmit').textContent = mode === 'login' ? 'Sign in' : 'Create account';
+    document.querySelector('#forgotPassword').hidden = mode !== 'login';
   };
   document.querySelector('#loginTab').onclick = () => setMode('login');
   document.querySelector('#signupTab').onclick = () => setMode('signup');
+  document.querySelector('#forgotPassword').onclick = async () => {
+    const email = document.querySelector('#email').value.trim();
+    if (!email) {
+      notice('Enter your email address first.');
+      document.querySelector('#email').focus();
+      return;
+    }
+
+    const button = document.querySelector('#forgotPassword');
+    button.disabled = true;
+    notice('Sending password reset email...');
+
+    try {
+      const { error } = await supabase.auth.resetPasswordForEmail(email, {
+        redirectTo: window.location.origin
+      });
+      if (error) throw error;
+      notice('If an account exists for that email, a password reset email has been sent. Check your inbox and spam folder.');
+    } catch (error) {
+      notice(safeError(error));
+    } finally {
+      button.disabled = false;
+    }
+  };
   document.querySelector('#authForm').onsubmit = async event => {
     event.preventDefault();
     const button = document.querySelector('#authSubmit');
@@ -73,6 +99,43 @@ function authView(message = '') {
       }
     } catch (error) { notice(safeError(error)); }
     finally { button.disabled = false; }
+  };
+}
+
+function showPasswordResetView() {
+  app.innerHTML = `
+    <main class="auth-shell">
+      <section class="auth-card">
+        <h2>Choose a new password</h2>
+        <form id="resetPasswordForm">
+          <label>New password
+            <input type="password" id="newPassword" minlength="8"
+              autocomplete="new-password" required>
+          </label>
+          <button class="primary full" type="submit" id="resetSubmit">
+            Update password
+          </button>
+        </form>
+        <p id="notice" class="notice"></p>
+      </section>
+    </main>`;
+
+  document.querySelector('#resetPasswordForm').onsubmit = async event => {
+    event.preventDefault();
+    const button = document.querySelector('#resetSubmit');
+    const password = document.querySelector('#newPassword').value;
+    button.disabled = true;
+    notice('Updating password...');
+
+    try {
+      const { error } = await supabase.auth.updateUser({ password });
+      if (error) throw error;
+      notice('Password updated. Loading your account...');
+      await loadApp();
+    } catch (error) {
+      notice(safeError(error));
+      button.disabled = false;
+    }
   };
 }
 
@@ -140,7 +203,7 @@ async function renderShell() {
     user = null; profile = null; authView();
   };
   document.querySelector('#safetyBtn').onclick = () => alert('Profanity is masked automatically on your screen. Use the report button on a message to send it to the Leaders.');
-  document.querySelector('#reportInfo').onclick = () => alert('Use the ⚑ Report button under a message and explain the rule violation. Reports are visible to the Leaders.');
+  document.querySelector('#reportInfo').onclick = () => alert('Use the ⚑ Report button on a message and explain the rule violation. Reports are visible to the Leaders.');
   document.querySelector('#openGov')?.addEventListener('click', openGovernmentDesk);
   const input = document.querySelector('#messageInput');
   input.oninput = () => { document.querySelector('#charCount').textContent = `${input.value.length} / 1500`; };
@@ -288,12 +351,27 @@ async function init() {
   }
   supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
   supabase.auth.onAuthStateChange(event => {
-    if (event === 'SIGNED_OUT') { user = null; profile = null; clearRoomSubscription(); authView(); }
+    if (event === 'PASSWORD_RECOVERY') {
+      showPasswordResetView();
+    }
+
+    if (event === 'SIGNED_OUT') {
+      user = null;
+      profile = null;
+      clearRoomSubscription();
+      authView();
+    }
   });
   try {
     const { data: { session }, error } = await supabase.auth.getSession();
     if (error) throw error;
-    if (session) await loadApp(); else authView();
+    if (window.location.hash.includes('type=recovery')) {
+      showPasswordResetView();
+    } else if (session) {
+      await loadApp();
+    } else {
+      authView();
+    }
   } catch (error) {
     app.innerHTML = `<main class="setup"><h2>Could not connect</h2><p>${esc(safeError(error))}</p><p>Check the Supabase URL, publishable key, and database setup.</p></main>`;
   }
