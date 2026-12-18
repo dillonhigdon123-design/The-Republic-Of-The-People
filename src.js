@@ -60,11 +60,9 @@ function authView(message = '') {
       document.querySelector('#email').focus();
       return;
     }
-
     const button = document.querySelector('#forgotPassword');
     button.disabled = true;
     notice('Sending password reset email...');
-
     try {
       const { error } = await supabase.auth.resetPasswordForEmail(email, {
         redirectTo: window.location.origin
@@ -119,14 +117,12 @@ function showPasswordResetView() {
         <p id="notice" class="notice"></p>
       </section>
     </main>`;
-
   document.querySelector('#resetPasswordForm').onsubmit = async event => {
     event.preventDefault();
     const button = document.querySelector('#resetSubmit');
     const password = document.querySelector('#newPassword').value;
     button.disabled = true;
     notice('Updating password...');
-
     try {
       const { error } = await supabase.auth.updateUser({ password });
       if (error) throw error;
@@ -203,7 +199,7 @@ async function renderShell() {
     user = null; profile = null; authView();
   };
   document.querySelector('#safetyBtn').onclick = () => alert('Profanity is masked automatically on your screen. Use the report button on a message to send it to the Leaders.');
-  document.querySelector('#reportInfo').onclick = () => alert('Use the ⚑ Report button on a message and explain the rule violation. Reports are visible to the Leaders.');
+  document.querySelector('#reportInfo').onclick = () => alert('Use the ⚑ Report button under a message and explain the rule violation. Reports are visible to the Leaders.');
   document.querySelector('#openGov')?.addEventListener('click', openGovernmentDesk);
   const input = document.querySelector('#messageInput');
   input.oninput = () => { document.querySelector('#charCount').textContent = `${input.value.length} / 1500`; };
@@ -241,7 +237,8 @@ function renderMessages() {
     const own = message.user_id === user.id;
     const time = new Date(message.created_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
     const safeBody = esc(filterText(message.body)).replace(/\n/g, '<br>');
-    return `<article class="message" data-id="${esc(message.id)}"><div class="avatar">${esc((message.profiles?.username || '?')[0].toUpperCase())}</div><div class="msg-content"><div class="msg-head"><b>${esc(message.profiles?.username || 'Citizen')}</b><span class="role-tag ${message.profiles?.role === 'leader' ? 'leader' : ''}">${roleName(message.profiles?.role)}</span><time>${esc(time)}</time></div><p class="msg-body">${safeBody}</p><div class="msg-actions"><button class="text-btn reveal" type="button">Reveal filtered text</button>${own ? '' : `<button class="text-btn report" data-id="${esc(message.id)}" type="button">⚑ Report</button>`}</div></div></article>`;
+    const canDelete = own || profile.role === 'admin';
+    return `<article class="message" data-id="${esc(message.id)}"><div class="avatar">${esc((message.profiles?.username || '?')[0].toUpperCase())}</div><div class="msg-content"><div class="msg-head"><b>${esc(message.profiles?.username || 'Citizen')}</b><span class="role-tag ${message.profiles?.role === 'leader' ? 'leader' : ''}">${roleName(message.profiles?.role)}</span><time>${esc(time)}</time></div><p class="msg-body">${safeBody}</p><div class="msg-actions"><button class="text-btn reveal" type="button">Reveal filtered text</button>${own ? '' : `<button class="text-btn report" data-id="${esc(message.id)}" type="button">⚑ Report</button>`}${canDelete ? `<button class="text-btn delete-message" data-id="${esc(message.id)}" type="button">Delete</button>` : ''}</div></div></article>`;
   }).join('') || '<div class="empty"><div>✦</div><b>The square is quiet.</b><p>Start the conversation.</p></div>';
   box.querySelectorAll('.reveal').forEach(button => button.onclick = () => {
     const article = button.closest('.message');
@@ -249,6 +246,24 @@ function renderMessages() {
     article.querySelector('.msg-body').textContent = message.body;
     button.textContent = 'Filtered text revealed';
     button.disabled = true;
+  });
+  box.querySelectorAll('.delete-message').forEach(button => button.onclick = async () => {
+    const message = messages.find(item => item.id === button.dataset.id);
+    if (!message) return;
+    const isOwn = message.user_id === user.id;
+    const promptText = isOwn ? 'Delete your message? This cannot be undone.' : 'Delete this member’s message? This cannot be undone.';
+    if (!confirm(promptText)) return;
+    button.disabled = true;
+    try {
+      const { error } = await supabase.from('messages').delete().eq('id', message.id);
+      if (error) throw error;
+      messages = messages.filter(item => item.id !== message.id);
+      renderMessages();
+      notice('Message deleted.');
+    } catch (error) {
+      alert(safeError(error));
+      button.disabled = false;
+    }
   });
   box.querySelectorAll('.report').forEach(button => button.onclick = async () => {
     const reason = prompt('Why are you reporting this message? (3–500 characters)');
@@ -271,6 +286,12 @@ function subscribeToRoom() {
         if (messages.length > 100) messages = messages.slice(-100);
         renderMessages();
       }
+    })
+    .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'messages' }, payload => {
+      const deletedId = payload.old?.id;
+      if (!deletedId) return;
+      messages = messages.filter(message => message.id !== deletedId);
+      renderMessages();
     }).subscribe();
 }
 
@@ -354,7 +375,6 @@ async function init() {
     if (event === 'PASSWORD_RECOVERY') {
       showPasswordResetView();
     }
-
     if (event === 'SIGNED_OUT') {
       user = null;
       profile = null;
