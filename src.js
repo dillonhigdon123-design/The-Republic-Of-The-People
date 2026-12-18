@@ -1,3 +1,4 @@
+
 import { createClient } from '@supabase/supabase-js';
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from './public/config.js';
 import { BLOCKED_WORDS } from './public/words.js';
@@ -53,6 +54,55 @@ function findAddressMatches(value) {
 
 function containsAddress(value) {
   return findAddressMatches(value).length > 0;
+}
+
+// Enforce basic community rules before messages are sent.
+function moderateMessage(value) {
+  const body = String(value ?? '').trim();
+
+  if (!body) return 'Messages cannot be empty.';
+  if (body.length > 1500) return 'Messages cannot exceed 1,500 characters.';
+  if (containsAddress(body)) return 'Physical addresses are not allowed. Remove the address and try again.';
+
+  const privateInfoPatterns = [
+    /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i,
+    /\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b/,
+    /\b(?:\d[ -]*?){13,19}\b/
+  ];
+
+  if (privateInfoPatterns.some(pattern => pattern.test(body))) {
+    return 'Possible private information detected. Email addresses, phone numbers, and payment-card numbers are not allowed.';
+  }
+
+  const harassmentPatterns = [
+    /\b(?:i will|i'm going to|im going to)\s+(?:hurt|attack|beat up|threaten)\s+(?:you|them|him|her)\b/i,
+    /\b(?:i will|i'm going to|im going to)\s+(?:find|come after)\s+(?:you|them|him|her)\b/i,
+    /\b(?:nobody likes you|everyone hates you|you are worthless|you are pathetic)\b/i,
+    /\b(?:shut up|idiot|moron)\b/i
+  ];
+
+  if (harassmentPatterns.some(pattern => pattern.test(body))) {
+    return 'This message may violate the respect and no-harassment rules. Please rewrite it respectfully.';
+  }
+
+  if (/(https?:\/\/|www\.)/i.test(body)) {
+    return 'Links are blocked to help keep spam out of the square.';
+  }
+
+  if (/(.)\1{9,}/i.test(body)) {
+    return 'Repeated-character spam is not allowed.';
+  }
+
+  const words = body.toLowerCase().split(/\s+/).filter(Boolean);
+  if (words.length >= 12) {
+    const counts = new Map();
+    for (const word of words) counts.set(word, (counts.get(word) || 0) + 1);
+    if ([...counts.values()].some(count => count >= 7)) {
+      return 'Repetitive spam is not allowed.';
+    }
+  }
+
+  return null;
 }
 
 function filterText(value) {
@@ -396,8 +446,9 @@ async function renderShell() {
 
     if (!body || banned) return;
 
-    if (containsAddress(body)) {
-      notice('Message not sent: it looks like it contains a physical address. Remove the address and try again.');
+    const moderationError = moderateMessage(body);
+    if (moderationError) {
+      notice(moderationError);
       return;
     }
 
@@ -463,6 +514,7 @@ function renderMessages() {
         </div>
         <p class="msg-body">${safeBody}</p>
         <div class="msg-actions">
+          ${own || profile.role === 'admin' ? `<button class="text-btn delete-message" data-id="${esc(message.id)}" type="button">Delete</button>` : ''}
           ${own ? '' : `<button class="text-btn report" data-id="${esc(message.id)}" type="button">⚑ Report</button>`}
         </div>
       </div>
@@ -489,6 +541,34 @@ function renderMessages() {
     } else {
       alert('Report sent to the Leaders. Thank you.');
     }
+  });
+
+  // Members can delete their own messages. Administrators can delete any message.
+  box.querySelectorAll('.delete-message').forEach(button => button.onclick = async () => {
+    const message = messages.find(item => item.id === button.dataset.id);
+    if (!message) return;
+
+    const canDelete = message.user_id === user.id || profile.role === 'admin';
+    if (!canDelete) {
+      alert('You do not have permission to delete this message.');
+      return;
+    }
+
+    if (!confirm('Delete this message? This cannot be undone.')) return;
+
+    button.disabled = true;
+    const { error } = await supabase.from('messages')
+      .delete()
+      .eq('id', button.dataset.id);
+
+    if (error) {
+      alert(safeError(error));
+      button.disabled = false;
+      return;
+    }
+
+    messages = messages.filter(item => item.id !== button.dataset.id);
+    renderMessages();
   });
 
   box.scrollTop = box.scrollHeight;
