@@ -1,4 +1,3 @@
-
 import { createClient } from '@supabase/supabase-js';
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from './public/config.js';
 import { BLOCKED_WORDS } from './public/words.js';
@@ -11,7 +10,9 @@ const configured =
   SUPABASE_ANON_KEY.length > 30 &&
   !SUPABASE_ANON_KEY.includes('YOUR_');
 
-let supabase, user = null, profile = null;
+let supabase, adminSupabase, memberSupabase, user = null, profile = null;
+let activeSessionSlot = 'member';
+const ACTIVE_SESSION_SLOT_KEY = 'rotp-active-session-slot';
 let activeRoom = 'general', msgSub = null, lockTimer = null;
 let lockCheckRunning = false;
 let messages = [], rooms = [], banned = false, lockState = false;
@@ -31,6 +32,57 @@ const notice = message => {
   const el = document.querySelector('#notice');
   if (el) el.textContent = message;
 };
+
+function clientForSlot(slot) {
+  return slot === 'admin' ? adminSupabase : memberSupabase;
+}
+
+function setActiveSessionSlot(slot) {
+  activeSessionSlot = slot === 'admin' ? 'admin' : 'member';
+  supabase = clientForSlot(activeSessionSlot);
+  try {
+    localStorage.setItem(ACTIVE_SESSION_SLOT_KEY, activeSessionSlot);
+  } catch {
+    // The current page still works if browser storage is unavailable.
+  }
+}
+
+async function switchSessionSlot(slot) {
+  const nextSlot = slot === 'admin' ? 'admin' : 'member';
+  if (nextSlot === activeSessionSlot) return;
+
+  await clearRoomSubscription();
+  setActiveSessionSlot(nextSlot);
+
+  const { data: { session }, error } = await supabase.auth.getSession();
+  if (error) throw error;
+
+  if (session) {
+    await loadApp();
+  } else {
+    user = null;
+    profile = null;
+    authView(`Sign in to your ${nextSlot === 'admin' ? 'Admin' : 'Member'} account.`);
+  }
+}
+
+function bindAuthEvents(client) {
+  client.auth.onAuthStateChange(event => {
+    // An inactive account's auth events must never replace the active screen.
+    if (client !== supabase) return;
+
+    if (event === 'PASSWORD_RECOVERY') {
+      showPasswordResetView();
+    }
+
+    if (event === 'SIGNED_OUT') {
+      user = null;
+      profile = null;
+      clearRoomSubscription();
+      authView();
+    }
+  });
+}
 
 /* ---------------- MODERATION ---------------- */
 
@@ -355,6 +407,12 @@ function authView(message = '') {
           <button class="tab active" id="loginTab" type="button">Sign in</button>
           <button class="tab" id="signupTab" type="button">Create account</button>
         </div>
+        <label id="sessionSlotLabel">Sign-in account
+          <select id="sessionSlot">
+            <option value="member" ${activeSessionSlot === 'member' ? 'selected' : ''}>Member account</option>
+            <option value="admin" ${activeSessionSlot === 'admin' ? 'selected' : ''}>Admin account</option>
+          </select>
+        </label>
         <form id="authForm">
           <label>Email<input type="email" id="email" required autocomplete="email"></label>
           <label id="usernameLabel" hidden>
@@ -381,6 +439,22 @@ function authView(message = '') {
     document.querySelector('#authSubmit').textContent =
       mode === 'login' ? 'Sign in' : 'Create account';
     document.querySelector('#forgotPassword').hidden = mode !== 'login';
+    document.querySelector('#sessionSlotLabel').hidden = mode === 'signup';
+
+    if (mode === 'signup') {
+      setActiveSessionSlot('member');
+      document.querySelector('#sessionSlot').value = 'member';
+    } else {
+      document.querySelector('#sessionSlot').value = activeSessionSlot;
+    }
+  };
+
+  document.querySelector('#sessionSlot').onchange = async event => {
+    try {
+      await switchSessionSlot(event.target.value);
+    } catch (error) {
+      notice(safeError(error));
+    }
   };
 
   document.querySelector('#loginTab').onclick = () => setMode('login');
@@ -421,8 +495,13 @@ function authView(message = '') {
 
     const email = document.querySelector('#email').value.trim();
     const password = document.querySelector('#password').value;
+    const selectedSlot = mode === 'signup'
+      ? 'member'
+      : document.querySelector('#sessionSlot').value;
 
     try {
+      setActiveSessionSlot(selectedSlot);
+
       if (mode === 'signup') {
         const username = document.querySelector('#username').value.trim();
         if (username.length < 3) {
@@ -437,13 +516,38 @@ function authView(message = '') {
 
         if (error) throw error;
 
-        if (data.session) await loadApp();
-        else notice('Account created. Check your email to confirm, then sign in.');
+        if (data.session) {
+          await loadApp();
+        } else {
+          notice('Account created. Check your email to confirm, then sign in.');
+        }
       } else {
-        const { error } = await supabase.auth.signInWithPassword({
+        const { data, error } = await supabase.auth.signInWithPassword({
           email, password
         });
         if (error) throw error;
+
+        const signedInUser = data.user || data.session?.user;
+        if (!signedInUser) throw new Error('Sign-in succeeded, but no user was returned.');
+
+        const { data: accountProfile, error: accountProfileError } = await supabase
+          .from('profiles')
+          .select('role')
+          .eq('id', signedInUser.id)
+          .single();
+
+        if (accountProfileError) throw accountProfileError;
+
+        const expectedSlot = accountProfile.role === 'admin' ? 'admin' : 'member';
+        if (expectedSlot !== selectedSlot) {
+          await supabase.auth.signOut({ scope: 'local' });
+          throw new Error(
+            accountProfile.role === 'admin'
+              ? 'That is the Admin account. Choose Admin account in the sign-in selector.'
+              : 'That is not an Admin account. Choose Member account in the sign-in selector.'
+          );
+        }
+
         await loadApp();
       }
     } catch (error) {
@@ -596,7 +700,7 @@ async function renderShell() {
             <div class="avatar">${esc((profile.username || 'C')[0].toUpperCase())}</div>
             <div class="user-meta">
               <b>${esc(profile.username)}</b>
-              <small>${roleName(profile.role)}</small>
+              <small>${roleName(profile.role)} · ${activeSessionSlot === 'admin' ? 'Admin session' : 'Member session'}</small>
             </div>
           </div>
           <button class="quiet full" id="signout" type="button">Sign out</button>
@@ -611,6 +715,7 @@ async function renderShell() {
           </div>
           <div class="top-actions">
             <span class="online-pill"><i></i> Live chat</span>
+            <button class="quiet" id="switchAccount" type="button">Switch account</button>
             <button class="quiet" id="safetyBtn" type="button">Safety</button>
           </div>
         </header>
@@ -694,10 +799,19 @@ async function renderShell() {
     };
   });
 
+  document.querySelector('#switchAccount').onclick = async () => {
+    const nextSlot = activeSessionSlot === 'admin' ? 'member' : 'admin';
+    try {
+      await switchSessionSlot(nextSlot);
+    } catch (error) {
+      alert(safeError(error));
+    }
+  };
+
   document.querySelector('#signout').onclick = async () => {
     await clearRoomSubscription();
 
-    const { error } = await supabase.auth.signOut();
+    const { error } = await supabase.auth.signOut({ scope: 'local' });
     if (error) notice(safeError(error));
 
     user = null;
@@ -1156,20 +1270,36 @@ async function init() {
     return;
   }
 
-  supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+  try {
+    const savedSlot = localStorage.getItem(ACTIVE_SESSION_SLOT_KEY);
+    activeSessionSlot = savedSlot === 'admin' ? 'admin' : 'member';
+  } catch {
+    activeSessionSlot = 'member';
+  }
 
-  supabase.auth.onAuthStateChange(event => {
-    if (event === 'PASSWORD_RECOVERY') {
-      showPasswordResetView();
-    }
-
-    if (event === 'SIGNED_OUT') {
-      user = null;
-      profile = null;
-      clearRoomSubscription();
-      authView();
+  // Each account gets its own persistent Supabase Auth storage key.
+  // This prevents one account's sign-in from replacing the other account's session.
+  adminSupabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    auth: {
+      storageKey: 'rotp-admin-auth',
+      persistSession: true,
+      autoRefreshToken: true,
+      detectSessionInUrl: activeSessionSlot === 'admin'
     }
   });
+
+  memberSupabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    auth: {
+      storageKey: 'rotp-member-auth',
+      persistSession: true,
+      autoRefreshToken: true,
+      detectSessionInUrl: activeSessionSlot === 'member'
+    }
+  });
+
+  supabase = clientForSlot(activeSessionSlot);
+  bindAuthEvents(adminSupabase);
+  bindAuthEvents(memberSupabase);
 
   try {
     const {
