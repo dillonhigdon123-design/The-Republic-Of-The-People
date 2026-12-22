@@ -494,13 +494,13 @@ function showPasswordResetView() {
 
 async function loadApp() {
   const {
-    data: { user: currentUser },
-    error: userError
-  } = await supabase.auth.getUser();
+    data: { session },
+    error: sessionError
+  } = await supabase.auth.getSession();
 
-  if (userError) throw userError;
+  if (sessionError) throw sessionError;
 
-  user = currentUser;
+  user = session?.user ?? null;
 
   // Check lockdown before deciding whether to show authentication or chat.
   lockState = await getLockdownStatus();
