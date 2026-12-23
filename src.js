@@ -28,10 +28,30 @@ const roleName = role => ({
 const safeError = error =>
   error?.message || 'Something went wrong. Please try again.';
 
+async function recordLoginHistory(userId, eventType) {
+  if (!userId || !['login_success', 'logout'].includes(eventType)) return;
+
+  try {
+    const reportedUserAgent =
+      typeof navigator !== 'undefined' ? String(navigator.userAgent || '').slice(0, 500) : '';
+
+    const { error } = await supabase.from('login_history').insert({
+      user_id: userId,
+      event_type: eventType,
+      user_agent: reportedUserAgent
+    });
+
+    if (error) console.warn('Login history event could not be saved:', error.message);
+  } catch (error) {
+    console.warn('Login history event could not be saved:', error);
+  }
+}
+
 const notice = message => {
   const el = document.querySelector('#notice');
   if (el) el.textContent = message;
 };
+
 
 function clientForSlot(slot) {
   return slot === 'admin' ? adminSupabase : memberSupabase;
@@ -548,6 +568,7 @@ function authView(message = '') {
           );
         }
 
+        await recordLoginHistory(signedInUser.id, 'login_success');
         await loadApp();
       }
     } catch (error) {
@@ -810,6 +831,7 @@ async function renderShell() {
 
   document.querySelector('#signout').onclick = async () => {
     await clearRoomSubscription();
+    await recordLoginHistory(user?.id, 'logout');
 
     const { error } = await supabase.auth.signOut({ scope: 'local' });
     if (error) notice(safeError(error));
@@ -1024,7 +1046,8 @@ async function openGovernmentDesk() {
     const [
       { data: decisions, error: decisionsError },
       { data: reports, error: reportsError },
-      { data: members, error: membersError }
+      { data: members, error: membersError },
+      { data: loginHistory, error: loginHistoryError }
     ] = await Promise.all([
       supabase.from('government_decisions')
         .select('*')
@@ -1039,14 +1062,22 @@ async function openGovernmentDesk() {
             .limit(20)
         : Promise.resolve({ data: [], error: null }),
 
-      profile.role === 'leader'
-        ? supabase.from('profiles').select('id,username').order('username')
+      profile.role === 'leader' || profile.role === 'admin'
+        ? supabase.from('profiles').select('id,username,role').order('username')
+        : Promise.resolve({ data: [], error: null }),
+
+      profile.role === 'admin'
+        ? supabase.from('login_history')
+            .select('id,user_id,event_type,user_agent,created_at,profiles(username,role)')
+            .order('created_at', { ascending: false })
+            .limit(100)
         : Promise.resolve({ data: [], error: null })
     ]);
 
     if (decisionsError) throw decisionsError;
     if (reportsError) throw reportsError;
     if (membersError) throw membersError;
+    if (loginHistoryError) throw loginHistoryError;
 
     card.innerHTML = `
       <h4>GOVERNMENT DESK</h4>
@@ -1054,6 +1085,29 @@ async function openGovernmentDesk() {
         All three Leaders must vote. The Administrator may veto an approved
         decision. A veto requires a new unanimous vote to override.
       </p>
+
+      ${profile.role === 'admin' ? `
+        <h4>ADMIN LOGIN HISTORY</h4>
+        <p class="tiny muted">
+          Shows successful sign-ins and sign-outs recorded by ROTP. Browser details
+          are reported by the member's browser and may not be exact. Failed sign-in
+          attempts and older events from before this feature are not included.
+          Passwords and IP addresses are never displayed here.
+        </p>
+        <label>Filter by account
+          <select id="loginHistoryFilter">
+            <option value="all">All accounts</option>
+            ${(members || []).map(member =>
+              `<option value="${esc(member.id)}">${esc(member.username)} · ${esc(roleName(member.role))}</option>`
+            ).join('')}
+          </select>
+        </label>
+        <div id="loginHistoryList">
+          ${(loginHistory || []).map(renderLoginHistoryRow).join('') ||
+            '<p class="tiny muted">No login events recorded yet. New events will appear here.</p>'}
+        </div>
+        <button class="quiet full" id="refreshLoginHistory" type="button">Refresh login history</button>
+      ` : ''}
 
       ${profile.role === 'leader' ? `
         <form id="proposalForm" class="gov-form">
@@ -1105,6 +1159,20 @@ async function openGovernmentDesk() {
     `;
 
     document.querySelector('#closeGov').onclick = () => renderShell();
+
+    const loginHistoryFilter = document.querySelector('#loginHistoryFilter');
+    const loginHistoryList = document.querySelector('#loginHistoryList');
+    const renderFilteredLoginHistory = () => {
+      if (!loginHistoryList) return;
+      const selectedUser = loginHistoryFilter?.value || 'all';
+      const filtered = selectedUser === 'all'
+        ? (loginHistory || [])
+        : (loginHistory || []).filter(item => item.user_id === selectedUser);
+      loginHistoryList.innerHTML = filtered.map(renderLoginHistoryRow).join('') ||
+        '<p class="tiny muted">No recorded events for this account.</p>';
+    };
+    loginHistoryFilter?.addEventListener('change', renderFilteredLoginHistory);
+    document.querySelector('#refreshLoginHistory')?.addEventListener('click', openGovernmentDesk);
 
     const typeSelect = document.querySelector('#decisionType');
     typeSelect?.addEventListener('change', () => {
@@ -1178,6 +1246,27 @@ async function openGovernmentDesk() {
     `;
     document.querySelector('#closeGov').onclick = () => renderShell();
   }
+}
+
+function renderLoginHistoryRow(item) {
+  const username = item.profiles?.username || 'Unknown account';
+  const role = roleName(item.profiles?.role);
+  const eventLabel = item.event_type === 'login_success'
+    ? 'Successful sign-in'
+    : 'Signed out';
+  const timestamp = new Date(item.created_at).toLocaleString();
+  const browser = String(item.user_agent || 'Not provided');
+
+  return `
+    <div class="gov-item">
+      <p><b>${esc(username)}</b> <span class="role-tag">${esc(role)}</span></p>
+      <p>${esc(eventLabel)}</p>
+      <p class="tiny muted">${esc(timestamp)}</p>
+      <details>
+        <summary class="tiny">Reported browser/device details</summary>
+        <p class="tiny">${esc(browser)}</p>
+      </details>
+    </div>`;
 }
 
 function renderDecision(decision) {
